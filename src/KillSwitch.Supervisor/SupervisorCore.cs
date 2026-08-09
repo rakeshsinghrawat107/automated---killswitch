@@ -21,6 +21,27 @@ namespace KillSwitch.Supervisor
         private readonly string _recoveryTokenFile;
         private readonly JobObjectManager _jobManager;
 
+        private static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> ValidStateTransitions = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["STARTING"] = new[] { "READY", "DEGRADED", "AUDIT_COMPROMISED" },
+            ["READY"] = new[] { "ANALYZING", "POLICY_CHECK", "PREPARED", "EXECUTING", "LOCKED", "DEGRADED", "RECOVERY_REQUIRED" },
+            ["ANALYZING"] = new[] { "POLICY_CHECK", "FAILED", "DEGRADED" },
+            ["POLICY_CHECK"] = new[] { "PREPARED", "FAILED", "DEGRADED" },
+            ["PREPARED"] = new[] { "EXECUTING", "FAILED", "LOCKED" },
+            ["EXECUTING"] = new[] { "VERIFYING", "FAILED", "STOPPING", "LOCKED" },
+            ["VERIFYING"] = new[] { "SUCCESS", "FAILED", "LOCKED" },
+            ["SUCCESS"] = new[] { "READY", "ANALYZING", "LOCKED" },
+            ["FAILED"] = new[] { "RECOVERY_REQUIRED", "REVERSAL", "LOCKED" },
+            ["STOPPING"] = new[] { "TERMINATING", "LOCKED" },
+            ["TERMINATING"] = new[] { "REVERSAL", "LOCKED" },
+            ["REVERSAL"] = new[] { "AUDITING", "LOCKED" },
+            ["AUDITING"] = new[] { "LOCKED", "RECOVERY_REQUIRED", "DEGRADED" },
+            ["LOCKED"] = new[] { "RECOVERY_REQUIRED" },
+            ["DEGRADED"] = new[] { "RECOVERY_REQUIRED", "LOCKED" },
+            ["RECOVERY_REQUIRED"] = new[] { "READY", "LOCKED" },
+            ["AUDIT_COMPROMISED"] = new[] { "RECOVERY_REQUIRED" }
+        };
+
         public SupervisorCore(string repoRoot, JobObjectManager jobManager)
         {
             _repoRoot = repoRoot ?? throw new ArgumentNullException(nameof(repoRoot));
@@ -58,19 +79,79 @@ namespace KillSwitch.Supervisor
 
         public void AppendAuditEntry(AuditEntry entry)
         {
-            entry.Sequence = LoadState().Sequence + 1;
             entry.Timestamp = DateTime.UtcNow;
+            entry.PreviousHash = ReadPreviousHash(_auditFile);
+            entry.Sequence = ReadLastSequence(_auditFile) + 1;
             CryptoUtils.AddHashes(entry);
             File.AppendAllText(_auditFile, JsonSerializer.Serialize(entry, JsonOptions()) + Environment.NewLine, Encoding.UTF8);
+            var state = LoadState();
+            state.Sequence = entry.Sequence;
+            WriteState(state);
+        }
+
+        private int ReadLastSequence(string logFile)
+        {
+            if (!File.Exists(logFile))
+            {
+                return 0;
+            }
+
+            for (var line = ReadLastNonEmptyLine(logFile); line != null; line = ReadPreviousLine(logFile, line))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using var document = JsonDocument.Parse(line);
+                    if (document.RootElement.TryGetProperty("sequence", out var sequenceElement) && sequenceElement.TryGetInt32(out var sequence))
+                    {
+                        return sequence;
+                    }
+                }
+                catch
+                {
+                    continue;
+                }
+            }
+
+            return 0;
+        }
+
+        private string? ReadLastNonEmptyLine(string logFile)
+        {
+            string? lastLine = null;
+            foreach (var line in File.ReadLines(logFile, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                lastLine = line;
+            }
+
+            return lastLine;
+        }
+
+        private string? ReadPreviousLine(string logFile, string currentLine)
+        {
+            // Since streams are forward-only, simplify by returning null so ReadLastSequence reads only the last non-empty line.
+            return null;
         }
 
         public void AppendActionEntry(TransactionRecord tx)
         {
-            tx.Sequence = LoadState().Sequence + 1;
             tx.Timestamp = DateTime.UtcNow;
             tx.PreviousHash = ReadPreviousHash(_actionLogFile);
+            tx.Sequence = ReadLastSequence(_actionLogFile) + 1;
             tx.EntryHash = CryptoUtils.CalculateHash(tx);
             File.AppendAllText(_actionLogFile, JsonSerializer.Serialize(tx, JsonOptions()) + Environment.NewLine, Encoding.UTF8);
+            var state = LoadState();
+            state.Sequence = tx.Sequence;
+            WriteState(state);
         }
 
         public bool IsLocked() => string.Equals(LoadState().CurrentState, "LOCKED", StringComparison.OrdinalIgnoreCase);
@@ -287,10 +368,8 @@ namespace KillSwitch.Supervisor
         public void LockSupervisor(string reason)
         {
             var state = LoadState();
-            state.CurrentState = "LOCKED";
             state.RequiresRecovery = true;
-            state.LastAction = reason;
-            WriteState(state);
+            TransitionSupervisorState(state, "LOCKED", reason);
             AppendAuditEntry(new AuditEntry
             {
                 Event = "kill_switch_activated",
@@ -311,10 +390,8 @@ namespace KillSwitch.Supervisor
             }
 
             var state = LoadState();
-            state.CurrentState = "READY";
             state.RequiresRecovery = false;
-            state.LastAction = "Recovery token accepted.";
-            WriteState(state);
+            TransitionSupervisorState(state, "READY", "Recovery token accepted.");
             AppendAuditEntry(new AuditEntry
             {
                 Event = "recovery_authorized",
@@ -387,6 +464,39 @@ namespace KillSwitch.Supervisor
                 WriteIndented = true,
                 DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
             };
+        }
+
+        private void ValidateStateTransition(SupervisorStateFile state, string nextState)
+        {
+            if (state.CurrentState is null)
+            {
+                return;
+            }
+
+            if (string.Equals(state.CurrentState, nextState, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (!ValidStateTransitions.TryGetValue(state.CurrentState, out var allowedTransitions))
+            {
+                throw new InvalidOperationException($"Invalid current state '{state.CurrentState}'.");
+            }
+
+            if (!allowedTransitions.Contains(nextState, StringComparer.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Invalid state transition from '{state.CurrentState}' to '{nextState}'.");
+            }
+        }
+
+        private void TransitionSupervisorState(SupervisorStateFile state, string nextState, string lastAction)
+        {
+            ValidateStateTransition(state, nextState);
+            state.CurrentState = nextState.ToUpperInvariant();
+            state.LastAction = lastAction;
+            state.LastTransitionAt = DateTimeOffset.UtcNow;
+            state.Sequence++;
+            WriteState(state);
         }
 
         private void EnsureRuntimeDirectory()
