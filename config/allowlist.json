@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "local-powershell",
+      "description": "Allow local PowerShell CLI for safe diagnostics.",
+      "path": "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+      "sha256": "",
+      "publisher": "Microsoft Windows",
+      "allowed_args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
+      "allow_wildcards": false
+    }
+  ]
+}

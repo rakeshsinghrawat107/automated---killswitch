@@ -1,0 +1,11 @@
+*.swp
+*.tmp
+runtime/
+*.log
+*.jsonl
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.DS_Store

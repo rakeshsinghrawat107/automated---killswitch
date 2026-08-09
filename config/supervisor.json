@@ -1,0 +1,9 @@
+{
+  "name": "KILL-SWITCH",
+  "version": "0.1.0",
+  "graceful_timeout_seconds": 5,
+  "hard_termination_timeout_seconds": 10,
+  "maximum_containment_seconds": 30,
+  "locked_state": "LOCKED",
+  "requires_recovery": true
+}

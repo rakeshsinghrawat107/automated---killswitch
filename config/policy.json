@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "default_decision": "DENY",
+  "default_risk": "CRITICAL",
+  "rules": [
+    { "id": "allowlisted-low", "risk": "LOW", "decision": "ALLOW_IF_ALLOWLISTED" },
+    { "id": "confirm-medium", "risk": "MEDIUM", "decision": "CONFIRM" },
+    { "id": "elevated-high", "risk": "HIGH", "decision": "ELEVATED_CONFIRM" },
+    { "id": "deny-critical", "risk": "CRITICAL", "decision": "DENY" }
+  ]
+}
